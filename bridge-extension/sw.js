@@ -1,6 +1,9 @@
 // Собирает состояния со всех вкладок, выбирает текущую и держит WebSocket
 // к виджету. Порт слушает только 127.0.0.1, наружу ничего не уходит.
-const PORT = 45219;
+// 45219 - виджет Now Playing, 45220 - BrowserMediaSession (публикует трек как
+// медиасессию Windows, её читает PhoneBox). Шлём всем, кто слушает: каждый
+// порт - своё соединение, отсутствие одного не мешает другому
+const PORTS = [45219, 45220];
 const STALE_MS = 30000;
 // Как часто сами спрашиваем вкладку о состоянии. Пульс из вкладки не годится:
 // браузер душит таймеры фоновой страницы, как только она замолкает, и на паузе
@@ -59,9 +62,18 @@ function quiet(v, now) {
   if (v.audible) return false;
   return now - (v.lastAudibleAt || v.firstSeen) > QUIET_MS;
 }
-let ws = null;
-let retry = 1000;
+const links = PORTS.map(port => ({ port, ws: null, retry: 1000, timer: null }));
 let lastSentKey = '';
+
+function openLinks() {
+  return links.filter(l => l.ws && l.ws.readyState === WebSocket.OPEN);
+}
+
+function broadcast(text) {
+  for (const l of openLinks()) {
+    try { l.ws.send(text); } catch {}
+  }
+}
 let pullTimer = null;
 
 function idOf(sender) {
@@ -100,12 +112,12 @@ function current() {
 }
 
 function push(force) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (!openLinks().length) return;
   const cur = current();
   if (!cur) {
     if (lastSentKey !== 'idle') {
       lastSentKey = 'idle';
-      ws.send(JSON.stringify({ type: 'idle' }));
+      broadcast(JSON.stringify({ type: 'idle' }));
     }
     return;
   }
@@ -116,11 +128,11 @@ function push(force) {
   const key = [s.playing, s.title, s.artist, s.art, Math.round(s.duration)].join('|');
   if (!force && key === lastSentKey) {
     // позиция всё равно нужна регулярно - виджет правит дрейф по ней
-    ws.send(JSON.stringify({ type: 'state', ...s, ...meta, ts: Date.now() }));
+    broadcast(JSON.stringify({ type: 'state', ...s, ...meta, ts: Date.now() }));
     return;
   }
   lastSentKey = key;
-  ws.send(JSON.stringify({ type: 'state', ...s, ...meta, ts: Date.now() }));
+  broadcast(JSON.stringify({ type: 'state', ...s, ...meta, ts: Date.now() }));
 }
 
 // Спрашиваем каждую известную вкладку напрямую: доставку сообщений throttling
@@ -159,15 +171,22 @@ function startPull() {
 }
 
 function connect() {
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  for (const l of links) connectLink(l);
+}
+
+function connectLink(l) {
+  if (l.ws && (l.ws.readyState === WebSocket.OPEN || l.ws.readyState === WebSocket.CONNECTING)) return;
+  if (l.timer) { clearTimeout(l.timer); l.timer = null; }
+  let ws;
   try {
-    ws = new WebSocket(`ws://127.0.0.1:${PORT}/`);
+    ws = new WebSocket(`ws://127.0.0.1:${l.port}/`);
   } catch {
-    schedule();
+    schedule(l);
     return;
   }
+  l.ws = ws;
   ws.onopen = () => {
-    retry = 1000;
+    l.retry = 1000;
     lastSentKey = '';
     push(true);
   };
@@ -190,7 +209,8 @@ function connect() {
         }
         let title = '';
         try { title = (await chrome.tabs.get(target.tabId)).title || ''; } catch {}
-        if (ws && ws.readyState === WebSocket.OPEN) {
+        // Ответ - тому, кто просил (виджету): ему нужно найти окно
+        if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'focused', title }));
         }
       })();
@@ -198,14 +218,16 @@ function connect() {
     }
     chrome.tabs.sendMessage(cur.tabId, msg, { frameId: cur.frameId }).catch(() => {});
   };
-  ws.onclose = () => { ws = null; schedule(); };
+  ws.onclose = () => { if (l.ws === ws) l.ws = null; schedule(l); };
   ws.onerror = () => { try { ws.close(); } catch {} };
 }
 
-function schedule() {
-  // Виджет может быть не запущен - переподключаемся редко и без паники
-  retry = Math.min(retry * 2, 15000);
-  setTimeout(connect, retry);
+function schedule(l) {
+  // Слушателя может не быть (виджет или BrowserMediaSession не запущены) -
+  // переподключаемся редко и без паники
+  if (l.timer) return;
+  l.retry = Math.min(l.retry * 2, 15000);
+  l.timer = setTimeout(() => { l.timer = null; connectLink(l); }, l.retry);
 }
 
 chrome.runtime.onMessage.addListener((msg, sender) => {
